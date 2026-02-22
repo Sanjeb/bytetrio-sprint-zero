@@ -1,92 +1,167 @@
-# University Payroll Notification Microservice Architecture
+# Architecture — Payroll Notification System (Sprint 0)
 
 ## 1. Overview
+This project is a Payroll Notification System that informs employees when payroll events occur (e.g., salary credited, payslip generated, payroll delayed). The system is designed using an event-driven approach so notifications can be delivered reliably across multiple channels (Email, SMS, In-App) with logging and retry support.
 
-This service provides payroll-related email notifications for a university payroll ecosystem. It consumes payroll events, applies user preferences, renders templates, dispatches email via SMTP, and records full audit logs.
+## 2. Goals
+- Send payroll-related notifications quickly and reliably.
+- Support multiple notification channels (Email/SMS/In-App).
+- Maintain an audit trail for compliance (who was notified, when, and status).
+- Allow administrators to configure templates, channels, and rules.
+- Design for future scalability (more users, more events, more channels).
 
-Primary architectural pattern: **event-driven microservice** with asynchronous job processing.
+## 3. Non-Goals (Sprint 0)
+- Full UI implementation (only planned).
+- Full production-grade SMS provider integration (only planned).
+- Complex payroll calculations (assumed to be done by an external payroll system).
 
-Flow:
+## 4. High-Level Architecture (Components)
 
-1. External Payroll System sends signed event to Event Trigger API.
-2. API validates, deduplicates, and enqueues a notification job.
-3. Worker processes jobs, renders templates, sends email, retries on transient failure.
-4. Audit trail is stored in PostgreSQL.
-5. Background maintenance handles reminders, retention cleanup, and scheduled notifications.
+### 4.1 Modules
+1. **Payroll System (External / Upstream)**
+   - Existing payroll software (HRMS/ERP).
+   - Emits events when payroll actions occur (credited, slip generated, failed).
 
-## 2. Logical Components
+2. **API Gateway / Web Server**
+   - Receives payroll events (webhook / REST endpoint).
+   - Performs authentication, validation, rate limiting (future).
 
-### 2.1 Event Trigger API (Express)
+3. **Event Processor**
+   - Converts incoming payroll data into internal events.
+   - Publishes events to the queue/event bus.
 
-Responsibilities:
-- Verify HMAC signature and payload schema
-- Detect duplicates (idempotency)
-- Persist incoming event metadata
-- Push normalized jobs to BullMQ queue
+4. **Message Queue / Event Bus**
+   - Decouples payroll events from notification delivery.
+   - Enables retries, scaling, and asynchronous processing.
+   - Examples: RabbitMQ/Kafka/SQS (implementation choice may vary).
 
-### 2.2 Queue Layer (Redis + BullMQ)
+5. **Notification Service**
+   - Reads events from the queue.
+   - Applies business rules (who should be notified, which channel).
+   - Calls channel providers.
 
-Responsibilities:
-- Decouple ingestion from delivery
-- Control retry behavior (3 attempts)
-- Support delayed jobs for scheduled notifications and reminders
-- Provide backpressure handling
+6. **Channel Providers**
+   - **Email Provider** (SMTP/SendGrid/etc.)
+   - **SMS Provider** (Twilio/etc.)
+   - **In-App Notifications** (DB + UI planned)
 
-### 2.3 Worker Processor
+7. **Template Service**
+   - Stores and renders message templates (subject/body).
+   - Supports placeholders like employee_name, month, amount.
 
-Responsibilities:
-- Resolve recipients
-- Enforce preferences and DND windows
-- Render template version with Handlebars
-- Send email through SMTP
-- Persist notification status and delivery logs
+8. **Database**
+   - Users, preferences, events, notification logs, templates, retry status.
+   - Enables audit trail and reporting.
 
-### 2.4 Email Service (Nodemailer)
+9. **Logging & Monitoring**
+   - Stores system logs and delivery outcomes.
+   - Used for debugging + compliance.
 
-Responsibilities:
-- SMTP transport (MailHog locally)
-- Delivery timeout and fail-fast behavior
-- Structured metadata for observability
+---
 
-### 2.5 Audit and Config Storage (PostgreSQL)
+## 5. Architecture Diagram (Text)
+[Payroll System]
+      |
+      |  (Payroll Event / Webhook)
+      v
+[API Gateway / Receiver]
+      |
+      v
+[Event Processor] ---> [Database: Events + Audit]
+      |
+      v
+[Queue / Event Bus]
+      |
+      v
+[Notification Service]
+   |        |        |
+   v        v        v
+[Email]   [SMS]   [In-App]
+   |
+   v
+[Database: Notification Logs]
 
-Responsibilities:
-- Store users, preferences, templates, notifications, delivery attempts, event dedupe records
-- Support log queries by user/date
-- Enforce data retention policy
+## 6. Data Flow (End-to-End)
+1. Payroll System generates an event (e.g., `PAYROLL_CREDITED`).
+2. API Receiver validates the request and extracts event data.
+3. Event Processor normalizes the payload and stores the event record.
+4. Event is pushed to the Queue/Event Bus.
+5. Notification Service consumes the event and resolves:
+   - recipients
+   - channels
+   - templates
+6. Notification Service sends messages using channel providers.
+7. Delivery results are stored in Notification Logs (success/failure/retries).
 
-## 3. Key Design Principles
+## 7. Key Business Rules (Examples)
+- If payroll is credited → notify employee via Email (default) + SMS (if enabled).
+- If payslip generated → notify employee, include link/attachment reference (future).
+- If payroll delayed → notify HR Admin + all impacted employees.
+- Each employee can opt-in/out of channels.
 
-- **Idempotency**: unique event IDs and deterministic dedupe key prevent duplicate processing.
-- **Retryable jobs**: BullMQ handles retry with configurable backoff.
-- **Template-driven messaging**: versioned templates with preview and controlled publication.
-- **Loose coupling**: payroll system only depends on contract + signature.
-- **Horizontal scale**: stateless API + independently scaled workers.
-- **Fail-safe execution**: final failure is logged and escalated.
-- **Configuration-driven behavior**: retry intervals, retention period, and SMTP from env/config table.
+## 8. Database Model (Sprint 0 Draft)
 
-## 4. NFR Mapping
+### 8.1 Tables / Collections
+- **users**
+  - user_id, name, email, phone, department, status
+- **notification_preferences**
+  - user_id, email_enabled, sms_enabled, inapp_enabled
+- **events**
+  - event_id, event_type, source, timestamp, payload_json
+- **templates**
+  - template_id, event_type, channel, subject, body, version, is_active
+- **notification_logs**
+  - log_id, event_id, user_id, channel, status, attempts, last_attempt_at, error_message
 
-- Delivery < 5s: asynchronous queue + simple render path + indexed DB lookups
-- 10,000 concurrent users: API remains lightweight, workers scale out by queue concurrency
-- 99.9% availability: separate API/worker processes, retry mechanisms, graceful degradation
-- Encryption in transit: HTTPS for API and TLS-enabled SMTP supported
-- Duplicate event safety: unique constraints + queue jobId strategy
+## 9. Reliability & Retry Strategy
+- If a notification fails:
+  - retry up to N times (e.g., 3)
+  - exponential backoff (e.g., 1 min, 5 min, 15 min)
+- After max retries:
+  - mark status as FAILED
+  - alert admin (future enhancement)
 
-## 5. Operational Observability
+## 10. Security Considerations
+- Webhook/API authentication (API key / JWT planned).
+- Sensitive config stored in `.env` (never commit secrets).
+- Audit logs are immutable (future enhancement).
+- Role-based access control planned for admin actions.
 
-- Structured JSON logs (request ID, event ID, notification ID)
-- Health endpoints for API and worker readiness
-- Persistent delivery attempt logs for audit and debugging
-- Metrics-ready integration points around queue and SMTP latency
+## 11. Performance & Scalability
+- Queue-based design allows horizontal scaling of Notification Service.
+- Multiple consumers can process events in parallel.
+- Templates cached for faster rendering (future).
+- Database indexing for event_id, user_id, status.
 
-## 6. Security
+## 12. Observability (Logs & Metrics)
+### Logs
+- Event received
+- Event published to queue
+- Notification attempt + status
+- Provider response / errors
 
-- HMAC validation for inbound payroll events
-- Payload schema validation
-- Environment-based secret management
-- Role checks for admin endpoints
+### Metrics (Future)
+- Delivery success rate (%)
+- Average notification latency (seconds)
+- Retry count
+- Queue depth
 
-## 7. Extensibility
+## 13. Deployment (Planned)
+- Docker + docker-compose used for local setup.
+- Services:
+  - api
+  - worker (notification service)
+  - database
+  - queue (if included)
 
-Channel abstraction (`channel` field + transport adapters) allows future SMS/push without core redesign.
+## 14. Future Enhancements (Roadmap)
+- Admin dashboard (manage templates, view logs, resend notifications).
+- SMS provider integration.
+- In-app notification UI.
+- Multi-language templates.
+- SLA alerts and escalation workflow.
+- Integration with enterprise tools (Slack/Teams).
+
+---
+**Document Owner:** Team  
+**Last Updated:** 2026-02-22
